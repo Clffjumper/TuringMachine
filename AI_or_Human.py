@@ -1,16 +1,14 @@
 """
-TURING ARENA - a Mind vs Model game that uses a real AI through an API key
-------------------------------------------------------------------------
-Needs only Python 3 (no pip installs). Works in a terminal or in Jupyter.
+TURING ARENA - a Mind vs Model game that uses Google Gemini (Google AI Studio API key)
+------------------------------------------------------------------------------------
+Needs only Python 3 (no pip installs). Works in Google Colab, Jupyter or a terminal.
 
-Supports:
-  - Anthropic (Claude)  -> key starts with "sk-ant-"
-  - OpenAI   (GPT)      -> key starts with "sk-"
-
-Set your key before running (recommended, so it is not shown on the projector):
-  Windows (cmd):   set AI_API_KEY=your_key_here
-  Mac/Linux:       export AI_API_KEY=your_key_here
-or just paste it when the program asks (input is hidden).
+The API key is read from a SECRET named GEMINI_API_KEY:
+  - Google Colab: click the key icon (Secrets) on the left, add GEMINI_API_KEY,
+    paste your AI Studio key (starts with "AIza") and turn on Notebook access.
+  - Terminal:  Windows (cmd):  set GEMINI_API_KEY=your_key_here
+               Mac/Linux:      export GEMINI_API_KEY=your_key_here
+If no secret is found, the program asks you to paste the key (input is hidden).
 
 GAMES
   1. Reverse Turing Test  - the AI is the judge. Convince it you are HUMAN.
@@ -23,52 +21,106 @@ import json
 import os
 import random
 import re
+import time
 import urllib.request
 import urllib.error
 
 # ----------------------------------------------------------------------
-# Settings - change the model names here if your account uses different ones
+# Settings - change the model name here if Google retires it
 # ----------------------------------------------------------------------
-ANTHROPIC_MODEL = "claude-sonnet-5-5"
-OPENAI_MODEL = "gpt-4o-mini"
-MAX_TOKENS = 300
+SECRET_NAME = "GEMINI_API_KEY"
+GEMINI_MODEL = "gemini-3.5-flash-lite"   # fastest model; use "gemini-3.8-flash" for smarter but slower replies
+RETRIES = 3        # how many times to try again if Gemini is busy
+THINKING = "low"   # how much the AI thinks before answering: "minimal", "low", "medium" or "high"
 
 
 # ----------------------------------------------------------------------
-# Talking to the AI (plain HTTP, no extra libraries)
+# Getting the API key from the secret
+# ----------------------------------------------------------------------
+def get_api_key():
+    # 1. Google Colab secret
+    try:
+        from google.colab import userdata
+        key = userdata.get(SECRET_NAME)
+        if key:
+            return key
+    except Exception:
+        pass
+    # 2. Environment variable with the same name
+    key = os.environ.get(SECRET_NAME)
+    if key:
+        return key
+    # 3. Ask the user (hidden)
+    return getpass.getpass("Paste your Google AI Studio API key (hidden): ")
+
+
+# ----------------------------------------------------------------------
+# Talking to Gemini (plain HTTP, no extra libraries)
 # ----------------------------------------------------------------------
 class AI:
     def __init__(self, api_key):
         self.key = api_key.strip()
-        self.provider = "anthropic" if self.key.startswith("sk-ant-") else "openai"
+        self.provider = "gemini"
 
     def ask(self, system, messages):
         """messages = [{"role": "user"/"assistant", "content": "..."}]"""
-        if self.provider == "anthropic":
-            url = "https://api.anthropic.com/v1/messages"
-            headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01",
-                       "content-type": "application/json"}
-            body = {"model": ANTHROPIC_MODEL, "max_tokens": MAX_TOKENS,
-                    "system": system, "messages": messages}
-        else:
-            url = "https://api.openai.com/v1/chat/completions"
-            headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
-            body = {"model": OPENAI_MODEL, "max_tokens": MAX_TOKENS,
-                    "messages": [{"role": "system", "content": system}] + messages}
+        print("   (AI is thinking...)", flush=True)
+        last_error = ""
+        for attempt in range(1, RETRIES + 1):
+            try:
+                return self._call(system, messages)
+            except RuntimeError as e:
+                last_error = str(e)
+                # A wrong key or wrong model will never work, so stop straight away
+                if "API error 400" in last_error or "API error 403" in last_error \
+                        or "API error 404" in last_error:
+                    raise
+                if attempt < RETRIES:
+                    wait = 3 * attempt
+                    print(f"   (Gemini is busy, trying again in {wait} seconds...)", flush=True)
+                    time.sleep(wait)
+        raise RuntimeError(last_error)
+
+    def _call(self, system, messages):
+        try:
+            return self._request(system, messages, THINKING)
+        except RuntimeError as e:
+            # If the model does not accept the thinking setting, ask again without it
+            if "API error 400" in str(e) and "think" in str(e).lower():
+                return self._request(system, messages, None)
+            raise
+
+    def _request(self, system, messages, thinking):
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{GEMINI_MODEL}:generateContent")
+        headers = {"x-goog-api-key": self.key, "Content-Type": "application/json"}
+        # Gemini calls the AI's role "model" instead of "assistant"
+        contents = [{"role": "model" if m["role"] == "assistant" else "user",
+                     "parts": [{"text": m["content"]}]} for m in messages]
+        # No token limit. Thinking is kept "low" so answers are quick but still sensible
+        body = {"system_instruction": {"parts": [{"text": system}]},
+                "contents": contents}
+        if thinking:
+            body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": thinking}}
 
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req) as resp:   # no time limit
                 data = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="ignore")[:300]
             raise RuntimeError(f"API error {e.code}: {detail}") from None
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"Network error: {e.reason}") from None
+        except Exception as e:
+            raise RuntimeError(f"Network error: {e}") from None
 
-        if self.provider == "anthropic":
-            return "".join(block.get("text", "") for block in data["content"]).strip()
-        return data["choices"][0]["message"]["content"].strip()
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        except (KeyError, IndexError, TypeError):
+            text = ""
+        if not text:
+            raise RuntimeError(f"Empty reply from Gemini: {json.dumps(data)[:300]}")
+        return text
 
 
 # ----------------------------------------------------------------------
@@ -212,12 +264,12 @@ def imitation_game(ai, rounds=3):
 
 # ----------------------------------------------------------------------
 def main():
-    key = os.environ.get("AI_API_KEY") or getpass.getpass("Paste your API key (hidden): ")
-    if not key.strip():
+    key = get_api_key()
+    if not key or not key.strip():
         print("No API key given. Exiting.")
         return
     ai = AI(key)
-    print(f"Connected using {ai.provider.upper()}.")
+    print(f"Connected using GOOGLE GEMINI ({GEMINI_MODEL}).")
 
     while True:
         print("\nChoose a game:\n  1 - Reverse Turing Test (AI judges you)\n"
@@ -234,9 +286,9 @@ def main():
             elif choice == "q":
                 print("Thanks for playing Turing Arena!")
                 break
-        except RuntimeError as e:
+        except Exception as e:
             print(f"\nProblem talking to the AI: {e}")
-            print("Check your API key, model name, internet connection and account credit.")
+            print("Check your API key (secret GEMINI_API_KEY), model name, internet connection and quota.")
 
 
 if __name__ == "__main__":
